@@ -23,3 +23,11 @@ import (
 func FetchModel(ctx context.Context, videoID string) (map[string]any, error) {
 	return play.PlayVideoTab(ctx, videoID)
 }
+
+// FetchAllItems 取一部剧的完整数字分集 ID 列表（App 目录接口）。
+// 用于网页详情页 vid_list 退化（只有前 3 集 / v1_ 前缀）时兜底。
+// 移植自 tsukiyo-zero/hongguotv 2026-11-27 修复，复用本包 V5 签名栈。
+// 返回值形如 ["7712033193213299736", ...]，顺序为第 1 集到末集。
+func FetchAllItems(ctx context.Context, bookID string) ([]string, error) {
+	return play.FetchAllItems(ctx, bookID)
+}

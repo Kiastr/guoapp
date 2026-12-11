@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"duanjuapp/native/core/hgv5"
 )
 
 const hongguoBaseURL = "https://hongguoduanju.com"
@@ -242,10 +244,28 @@ func (d *Downloader) fetchHongguoWebChapters(ctx context.Context, sourceID strin
 	}
 	title := firstNonEmpty(mapString(detail, "series_name", "series_title", "name"), sourceID)
 	vids := anyList(detail["vid_list"])
+
+	// 【+232：详情页分集退化兜底，对齐 tsukiyo-zero/hongguotv 2026-11-27 修复】
+	// 官网 detail 的 vid_list 自 11-27 起只给前 3 集（渐进加载），且 vid 从纯数字
+	// 变成 `v1_xxx` 前缀——播放接口不认，下游 resolveHongguoMedia 的 hongguoNumericID
+	// 纯数字校验会把正常分集判成「ID 无效」，导致取流全失败（实测两部剧都只解析出 3 集）。
+	// 退化判据：vid_list 为空、出现 `v1_` 前缀（非纯数字）、或数量明显少于 episode_cnt。
+	// 命中时改走 App 目录接口 all_items 取完整数字分集（复用 V5 签名栈，实测 110 集），
+	// 成功则直接用；失败才回退原网页 vid_list（并过滤掉 v1_ 等无效 ID），行为不比升级前差。
+	if hongguoVidsDegraded(vids, detail) {
+		if ids, aerr := hgv5.FetchAllItems(ctx, sourceID); aerr == nil && len(ids) > 0 {
+			chapters := make([]Chapter, 0, len(ids))
+			for idx, vid := range ids {
+				chapters = append(chapters, Chapter{ID: providerChapterID(sourceHongguo, sourceID, vid), Source: sourceHongguo, Title: fmt.Sprintf("第%d集", idx+1), VideoURL: "hongguo-cenc://" + vid, CurrentEpisode: rawEpisode(idx + 1)})
+			}
+			return title, chapters, nil
+		}
+	}
 	chapters := make([]Chapter, 0, len(vids))
 	for i, v := range vids {
 		vid := strings.TrimSpace(fmt.Sprint(v))
-		if vid == "" || vid == "<nil>" {
+		// 11-27 起网页可能混入 v1_ 前缀的无效 ID，跳过以免带进取流链路。
+		if vid == "" || vid == "<nil>" || !hongguoNumericID.MatchString(vid) {
 			continue
 		}
 		idx := i + 1
@@ -255,6 +275,21 @@ func (d *Downloader) fetchHongguoWebChapters(ctx context.Context, sourceID strin
 		return title, nil, errors.New("红果详情没有返回剧集 ID")
 	}
 	return title, chapters, nil
+}
+
+// hongguoVidsDegraded 判断官网详情页的 vid_list 是否已退化（2026-11-27 变更）：
+//   - 任一 vid 非纯数字（如 v1_xxx 前缀）→ 退化，播放接口不认；
+//   - vid_list 数量少于标称总集数（episode_cnt / total_episode）→ 退化，官网只给前 3 集。
+//
+// 抽成纯函数便于单测覆盖，不依赖网络。
+func hongguoVidsDegraded(vids []any, detail map[string]any) bool {
+	for _, v := range vids {
+		if vid := strings.TrimSpace(fmt.Sprint(v)); vid != "" && !hongguoNumericID.MatchString(vid) {
+			return true
+		}
+	}
+	total, _ := strconv.Atoi(mapString(detail, "episode_cnt", "total_episode"))
+	return total > len(vids) && len(vids) > 0
 }
 
 func parseRouterData(raw string) map[string]any {
