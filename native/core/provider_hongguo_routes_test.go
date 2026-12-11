@@ -485,8 +485,10 @@ func TestHongguoRouteDjapiStaticallyDisabled(t *testing.T) {
 	var found bool
 	for _, route := range hongguoRoutes {
 		if route.Name != hongguoRouteDjapi {
-			if route.Disabled {
-				t.Fatalf("线路 %q 不应被静态禁用（本次只禁 djapi）", route.Name)
+			// +233 起 web 也是静态禁用（服务端 protectedPlayback 关闭网页明文播放），
+			// 这里只要求 drpys / app 两条实际取流线路保持启用。
+			if route.Disabled && route.Name != hongguoRouteWeb {
+				t.Fatalf("线路 %q 不应被静态禁用（当前只禁 web 与 djapi）", route.Name)
 			}
 			continue
 		}
@@ -508,6 +510,38 @@ func TestHongguoRouteDjapiStaticallyDisabled(t *testing.T) {
 	resetHongguoRouteHealth(t)
 	if hongguoRoutesHealth.skip(hongguoRouteDjapi, time.Now()) {
 		t.Fatalf("静态禁用不应走健康度熔断（两者语义不同）")
+	}
+}
+
+// web 线路自 +233 起静态禁用：服务端在网页 _ROUTER_DATA 里下发
+// protectedPlayback 并移除了 video_player_info，属服务端开关、不会自愈，
+// 上游 tsukiyo-zero/hongguotv 同日也放弃了网页路径。这里锁死三点：
+// 仍然登记表项、写明禁用原因、保留 Resolve 以便上游恢复时一键改回。
+func TestHongguoRouteWebStaticallyDisabled(t *testing.T) {
+	var found bool
+	for _, route := range hongguoRoutes {
+		if route.Name != hongguoRouteWeb {
+			continue
+		}
+		found = true
+		if !route.Disabled {
+			t.Fatalf("web 应为静态禁用（服务端已关闭网页明文播放）")
+		}
+		if strings.TrimSpace(route.DisabledReason) == "" {
+			t.Fatalf("web 静态禁用必须写明原因")
+		}
+		if route.Resolve == nil {
+			t.Fatalf("web 静态禁用也应保留 Resolve，便于上游复活时一键恢复")
+		}
+	}
+	if !found {
+		t.Fatalf("注册表缺少 web 表项：错误聚合依赖它输出网页线路状态")
+	}
+	// 分发计划里 web 必须永远为 false
+	for i, allowed := range hongguoRouteDispatch(hongguoRoutes, time.Now()) {
+		if hongguoRoutes[i].Name == hongguoRouteWeb && allowed {
+			t.Fatalf("web 已静态禁用，分发计划不应放行")
+		}
 	}
 }
 
@@ -549,22 +583,24 @@ func TestHongguoRouteDispatchNoForcedReleaseWhenAnyHealthy(t *testing.T) {
 	for i := 0; i < hongguoHealthFailFastStreak; i++ {
 		hongguoRoutesHealth.noteFail(hongguoRouteDrpy, now, hongguoFailSignature)
 	}
-	// 阶段一：drpys 冷却中，但 app/web 还能试 → 不算死锁，按正常回退走备选，
+	// 阶段一：drpys 冷却中，但 app 还能试 → 不算死锁，按正常回退走备选，
 	// 不放行冷却中的首选（否则首选等于永不熔断）。
+	// 注：+233 起 web / djapi 均静态禁用，可用备选只剩 app 一条。
 	inside := now.Add(time.Minute)
 	plan := hongguoRouteDispatch(hongguoRoutes, inside)
 	if plan[0] {
 		t.Fatalf("存在可执行的备选线路时不应强制放行冷却中的 drpys，plan=%v", plan)
 	}
-	if !plan[1] || !plan[2] {
-		t.Fatalf("未熔断的 app/web 应执行，plan=%v", plan)
+	if !plan[1] {
+		t.Fatalf("未熔断的 app 应执行，plan=%v", plan)
 	}
-	// 阶段二：备选也被记满 → 下次点击一条都执行不了 → 才放行首选。
+	if plan[2] {
+		t.Fatalf("web 已静态禁用，不应执行，plan=%v", plan)
+	}
+	// 阶段二：备选（app）也被记满 → 下次点击一条都执行不了 → 才放行首选。
 	// 这正是用户场景：冷却期内点几次能把备选试完，再点一次就能重新试到 drpys。
-	for _, name := range []string{hongguoRouteApp, hongguoRouteWeb} {
-		for i := 0; i < hongguoHealthFailFastStreak; i++ {
-			hongguoRoutesHealth.noteFail(name, inside, hongguoFailSignature)
-		}
+	for i := 0; i < hongguoHealthFailFastStreak; i++ {
+		hongguoRoutesHealth.noteFail(hongguoRouteApp, inside, hongguoFailSignature)
 	}
 	plan = hongguoRouteDispatch(hongguoRoutes, inside.Add(time.Second))
 	if !plan[0] {

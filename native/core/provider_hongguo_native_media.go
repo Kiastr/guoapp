@@ -31,6 +31,14 @@ package core
 //     未改本线路。11-20 的加固再次印证：匿名 POST 门被静默拒绝，与本线路旧签名的
 //     困境同形，故本线路继续保留为末位兜底，不单独跟进。
 //
+// 【+233 / 2026-12-11：本线路已换代复活，上面的「旧签名兜底」结论作废】
+// 不再由本文件自己实现签名，改为直接复用 hgv5 子包里的 PlayMultiModel —— 同属
+// /novel/player/multi_video_model/ 接口族，但 path 是 .../player/v1/、方法是
+// POST + gzip body，与 drpys 的 GET video_tab 是两条独立通道。沙箱实网验证：
+// code=0、video_model 13.5KB（JSON 字符串）、video_list 10 档、最高 1080p。
+// 旧 551 路径完整保留，仅在新栈「请求失败」时兜底（与 drpys +231 改造同策略），
+// 因此本线路不再依赖已停更的 551 签名族，也不必再追其上游。
+//
 // 记录出处是为了将来维护时能对照上游版本、判断是否又换代，不靠盲改。
 
 import (
@@ -42,6 +50,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"duanjuapp/native/core/hgv5"
 )
 
 // hongguoAppPlaybackPath 是 App 取流端点。
@@ -107,8 +117,33 @@ func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoI
 	if !hongguoNumericID.MatchString(videoID) {
 		return providerMedia{}, errors.New("红果视频 ID 无效")
 	}
+	// 【+233：本线路改用 V5 批量端点，线路复活】
+	//
+	// 原先这里走 hongguoAnonPlayback + hongguoAppVideoModelAt，用的是文件头记录的
+	// v04.04.05 旧 551 签名。红果 2026-11-16 换代 v5 后，该签名实测一律 HTTP 200
+	// 空 body（本文件头部「上游更新跟踪」结论），这条线路自此长期不通。
+	//
+	// 继任者就在 hgv5 子包里：PlayMultiModel 打的是
+	//   POST /novel/player/multi_video_model/player/v1/   （gzip body，V5 签名）
+	// 而 drpys 第一段打的是
+	//   GET  /video_tab/multi_video_model/v1/             （无 body）
+	// 同域不同 path、不同方法、不同协议——是真正独立的第二条通道，不是把 drpys
+	// 抄一遍。实测（2026-12-11）该端点直接返回 13.5KB video_model（JSON 字符串形态），
+	// 经 hongguoAppModel 解出 video_list 10 档、最高 1080p，可正常选档。
+	//
+	// 【回退策略与 drpys 的 +231 改造一致】仅当新栈「请求失败」时才回退旧 551 路径，
+	// 保证新协议失效时行为不比升级前差；若新栈拿到了响应但解析/选档失败，说明问题在
+	// 片源或结构本身（旧协议打同一接口族，同样拿不到），不再多花一次必败请求。
+	result, err := hgv5.FetchModelLegacy(ctx, videoID)
+	if err == nil {
+		model, modelErr := hongguoAppModel(result, videoID)
+		if modelErr != nil {
+			return providerMedia{}, modelErr
+		}
+		return selectHongguoAppMedia(model)
+	}
 	payload := hongguoAppPlaybackPayload(videoID)
-	result, _, err := hongguoAnonPlayback(ctx, downloader, func(ctx context.Context, identity hongguoAnonDevice) (map[string]any, error) {
+	result, _, err = hongguoAnonPlayback(ctx, downloader, func(ctx context.Context, identity hongguoAnonDevice) (map[string]any, error) {
 		return downloader.hongguoAppVideoModelAt(ctx, hongguoAppPlaybackPath, payload, identity)
 	})
 	if err != nil {

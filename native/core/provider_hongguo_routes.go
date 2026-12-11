@@ -97,8 +97,19 @@ var hongguoRoutes = []hongguoRoute{
 		},
 	},
 	{
-		Name:   hongguoRouteWeb,
-		Signer: "none",
+		// 【+233 静态禁用】web（网页播放页 hongguoduanju.com/player/...）已结构性失效：
+		// 服务端在 _ROUTER_DATA 的下发里加了 protectedPlayback: true，
+		// 页面级 video_player_info / videoList 字段整段消失（2026-12-11 实网复核，
+		// 同一部剧 +232 时还是 HTTP 404，现在变成 200 + 受保护标记）。
+		// 这是服务端开关，不是签名或参数问题——上游 tsukiyo-zero/hongguotv 也在
+		// 2026-11-27 放弃网页路径、整体改走 App 目录接口，没有可跟进的上游修法。
+		// 因此按 djapi 同样的处置保留表项、不再实际请求：每次失败少发一次必败请求，
+		// 日志里也不会再出现一段永远无法解释的「网页取流失败」。
+		// 上游若恢复明文播放，把 Disabled 改回 false 即可，无需恢复被删代码。
+		Name:           hongguoRouteWeb,
+		Signer:         "none",
+		Disabled:       true,
+		DisabledReason: "网页明文播放已被服务端关闭（protectedPlayback）",
 		Resolve: func(ctx context.Context, d *Downloader, seriesID, videoID string) (providerMedia, error) {
 			return d.resolveHongguoWebMedia(ctx, seriesID, videoID)
 		},
