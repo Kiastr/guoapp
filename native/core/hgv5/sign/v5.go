@@ -206,7 +206,21 @@ func medusaV5(rawURL string, body []byte, ts uint32, nowMs int64, s *PlaybackSig
 	if err != nil {
 		return "", err
 	}
-	flags := Unhex("4480000000000000")
+	// 【+234 / 2026-12-15：对齐 N3urda/hongguoTV 0.16.30 的 V5 签名字段修正】
+	//
+	// 上游提交 b993185f39c5「fix(playback): restore fresh anonymous sessions」查明了
+	// 全新匿名设备取流被静默拒绝（HTTP 200 空 body）的根因在签名里的两个字段：
+	//   1. 外层 message field 10 及 transformed 前缀的 flags：
+	//      旧值 4480000000000000 → 全零 8 字节（docs 原文：old flags can produce
+	//      HTTP 200 with an empty body for newly registered anonymous devices）
+	//   2. Medusa field 21：旧值 312 → 369（zigzag 738）
+	//      上游原文：7.4.7.32 的真实网络请求用 369；SDK 直调仍输出 312 但被 200/0B 拒绝。
+	//
+	// 【本项目实测 2026-12-15（沙箱）】改前 video_tab 返回空 body（此前误判为
+	// 「端点级风控差异」——同一套旧签名打 POST multi_video_model 却偶尔能通）；
+	// 改后 video_tab(GET) 与 multi_video_model(POST) 两条通道 3/3 集全部拿到模型，
+	// drpys 首选线路在沙箱恢复可用，且 POST 通道（app 线路）不受影响。
+	flags := make([]byte, 8)
 	version := who["version_name"]
 	did := who["device_id"]
 	devType := who["device_type"]
@@ -245,7 +259,9 @@ func medusaV5(rawURL string, body []byte, ts uint32, nowMs int64, s *PlaybackSig
 	magic := Unhex("2d4b4fca49750d433fb5ae2c226dcc56")
 	key := Unhex("b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d")
 	f24 := `{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}`
-	msg := new(proto).bytes(1, magic).sint(2, 5).sint(3, int64(u32rand(random))).str(4, "8662").str(5, did).str(6, "646637794").str(7, version).str(8, "v04.10.03-ml-android").sint(9, 0x040a0300).bytes(10, flags).sint(12, int64(ts)).bytes(13, f13).bytes(14, head(qh, 6)).bytes(15, nested).str(16, secToken).sint(17, int64(ts)).str(20, "none").sint(21, 312).bytes(23, env).str(24, f24).get()
+	// field 21 = 369（旧值 312）——与上方 flags 同属 【+234】的 V5 签名修正，
+	// 详见 flags 处注释与 N3urda/hongguoTV 0.16.30。
+	msg := new(proto).bytes(1, magic).sint(2, 5).sint(3, int64(u32rand(random))).str(4, "8662").str(5, did).str(6, "646637794").str(7, version).str(8, "v04.10.03-ml-android").sint(9, 0x040a0300).bytes(10, flags).sint(12, int64(ts)).bytes(13, f13).bytes(14, head(qh, 6)).bytes(15, nested).str(16, secToken).sint(17, int64(ts)).str(20, "none").sint(21, 369).bytes(23, env).str(24, f24).get()
 	nonce := u32rand(random)
 	hash := SM3(cat(key, le32(nonce), key))
 	high := (nonce >> 16) & 255

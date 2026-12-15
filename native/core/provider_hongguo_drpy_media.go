@@ -51,6 +51,16 @@ package core
 //     sec_device_token、9 安全头、36 字段 query、74332/7.4.3.32 取流画像。
 //     其纯 Go 签名栈（internal/sign + internal/lvguoplay）原样搬入 native/core/hgv5，
 //     实网验证 GET video_tab code=0 + 23KB video_model，端到端拿到可播 CDN 直链。
+//
+// 【+234 / 2026-12-15 上游跟踪】N3urda/hongguoTV 0.16.30（12-03，提交 b993185f39c5）
+// 查明「全新匿名设备 HTTP 200 空 body」的根因是 V5 签名两处字段：外层 flags
+// 4480000000000000 → 全零 8 字节、Medusa field21 312 → 369（对应 7.4.7.32 真机请求）。
+// 改到 hgv5/sign/v5.go 后沙箱实测：video_tab 由空 body 恢复为 3/3 集出模型，drpys 首选
+// 线路复活；POST multi_video_model（app 线路）同样正常。同版本 0.16.36（12-11，提交
+// 1727044b，issue #206/#213）补了 bytevc2-only 时的兼容编码协商：同 fallback_api 加
+// codec_type=1 出 h265、codec_type=3 出 bytevc1，已移植进 resolveHongguoDrpyMedia。
+// 其余上游提交（tsukiyo / lvguo-core 3.3.x / drpys 2.0.7 / ch6vip）12-15 复核均未见
+// 取流协议新变动；lvguo-core 仍走 Rust + CENC 网关架构，不跟。
 
 import (
 	"bytes"
@@ -142,7 +152,88 @@ func (downloader *Downloader) resolveHongguoDrpyMedia(ctx context.Context, video
 	if err != nil {
 		return providerMedia{}, err
 	}
-	return hgDrpySelectMedia(info, videoID, requestedQuality)
+	media, selectErr := hgDrpySelectMedia(info, videoID, requestedQuality)
+	if selectErr == nil {
+		return media, nil
+	}
+	// 【+234 / 2026-12-15：bytevc2-only 时的兼容编码补查】
+	//
+	// 移植自 N3urda/hongguoTV 0.16.36（commit 1727044b，issue #206/#213）：
+	// 红果默认下发的 video_list 可能整组都是 bytevc2（字节私有编码，只有官方 App
+	// 的解码器能解），选档层按设计过滤后就会报「本集暂未提供兼容的 H.264/HEVC 片源」。
+	// 上游发现同一个 fallback_api 追加查询参数即可协商出通用编码：
+	//   codec_type=1 → h265（HEVC）
+	//   codec_type=3 → bytevc1
+	// 【本项目实测 2026-12-15】第 1 集 base 5 档全 bytevc2 → codec_type=1 返回 5 档
+	// h265（最高 1280x720），codec_type=3 返回 5 档 bytevc1。
+	// 仅当「档位非空但全部是不兼容编码」时才补查，其余失败原因（无档位、密钥无效、
+	// 域名不符等）不做无谓的额外请求。
+	if hgDrpyOnlyAppCodec(info) {
+		if negotiated, err := hgDrpyNegotiateCodec(ctx, fallback, videoID, requestedQuality); err == nil {
+			return negotiated, nil
+		}
+	}
+	return providerMedia{}, selectErr
+}
+
+// hgDrpyOnlyAppCodec 判断该模型里的档位是否全是 App 私有编码（codecRank >= 2，
+// 如 bytevc2）。没有任何档位时返回 false——那不是「编码不兼容」，补查没有意义。
+func hgDrpyOnlyAppCodec(info map[string]any) bool {
+	rows := hgDrpyMediaRows(info)
+	if len(rows) == 0 {
+		return false
+	}
+	for _, row := range rows {
+		if row.codecRank < 2 {
+			return false
+		}
+	}
+	return true
+}
+
+// hgDrpyNegotiateCodec 依次用 codec_type=1 / 3 请求同一个 fallback_api，尝试拿到
+// 设备可解码的 H.264/HEVC 档位。与 drpys 第二段同源（同一 URL、同 UA），只是多一个
+// 查询参数；返回任一可用选档即止。
+func hgDrpyNegotiateCodec(ctx context.Context, fallback, videoID, requestedQuality string) (providerMedia, error) {
+	var lastErr error
+	for _, codec := range []string{"1", "3"} {
+		target, err := hgDrpyWithCodecType(fallback, codec)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, err := hgDrpyRequestJSON(ctx, http.MethodGet, target, map[string]string{"User-Agent": hgDrpyVideoUA}, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		info, err := hgDrpyVideoInfo(body)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		media, err := hgDrpySelectMedia(info, videoID, requestedQuality)
+		if err == nil {
+			return media, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("本集暂未提供兼容的 H.264/HEVC 片源")
+	}
+	return providerMedia{}, lastErr
+}
+
+// hgDrpyWithCodecType 在 fallback URL 上设置 codec_type 查询参数（保留其余参数）。
+func hgDrpyWithCodecType(rawURL, codec string) (string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	query := parsed.Query()
+	query.Set("codec_type", codec)
+	parsed.RawQuery = query.Encode()
+	return parsed.String(), nil
 }
 
 // hgv5ModelUsable 判断 v2.0.8 栈返回的响应是否真的含本集 video_model。
